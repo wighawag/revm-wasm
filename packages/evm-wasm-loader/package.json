@@ -1,6 +1,6 @@
 {
 	"name": "evm-wasm-loader",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "The typed JavaScript API shared by revm-wasm and evm2-wasm: loads an EVM compiled to WebAssembly. Contains no EVM itself.",
 	"license": "MIT",
 	"author": "wighawag",
