@@ -207,6 +207,23 @@ export class Evm {
 		);
 	}
 
+	/**
+	 * A second instance of the same artifact, over the same state and with the
+	 * same defaults. Its memory and its stack are its own, so whatever happens to
+	 * it does not reach this one.
+	 *
+	 * For work that may exhaust them: an instance that threw a `RangeError` or a
+	 * `WebAssembly.RuntimeError` cannot be used again.
+	 */
+	sibling(): Evm {
+		const make = siblings.get(this);
+		if (!make)
+			throw new Error(
+				`${this.#label}: sibling() needs an instance made by createEvm or its like`,
+			);
+		return make();
+	}
+
 	/** The store backing this instance, when one was used (rather than a raw host). */
 	get state(): StateStore | undefined {
 		return this.#store;
@@ -288,11 +305,26 @@ export class Evm {
 			}
 			flags |= Flags.RECORD_CALLS;
 		}
+		const frames = options.recordFrames === true;
+		if (frames) {
+			// As above: an artifact without it would ignore the bit.
+			if (this.outcomeFormatVersion < 6) {
+				throw new Error(
+					`${this.#label}: this artifact (build "${this.info.build}", outcome format ` +
+						`v${this.outcomeFormatVersion}) does not record frames, which needs ` +
+						'outcome format v6. evm2.wasm has it from evm2-wasm 0.2.0; revm.wasm does not.',
+				);
+			}
+			flags |= Flags.RECORD_FRAMES;
+		}
 		const blob = this.executeRaw(
 			encodeRequest(options, this.#defaults, flags),
 			{light},
 		);
-		return decodeOutcome(blob, {recordedCalls: record});
+		return decodeOutcome(blob, {
+			recordedCalls: record,
+			recordedFrames: frames,
+		});
 	}
 
 	/**
@@ -441,6 +473,9 @@ export type EvmClass<T extends Evm> = new (
 	expectEngine?: string,
 ) => T;
 
+/** How to make another of each instance: see {@link Evm.sibling}. */
+const siblings = new WeakMap<Evm, () => Evm>();
+
 function instantiate<T extends Evm>(
 	EvmType: EvmClass<T>,
 	module: WebAssembly.Module,
@@ -470,12 +505,16 @@ function instantiate<T extends Evm>(
 	instance = new WebAssembly.Instance(module, {
 		revm_wasm_host: host as unknown as WebAssembly.ModuleImports,
 	});
-	return new EvmType(
+	const evm = new EvmType(
 		instance.exports as unknown as RawExports,
 		buildDefaults(options),
 		store,
 		options.expectEngine,
 	);
+	// `state: store`, or a defaulted MemoryStore would not be shared.
+	const again = options.host ? options : {...options, state: store};
+	siblings.set(evm, () => instantiate(EvmType, module, again));
+	return evm;
 }
 
 /** {@link CreateOptions} whose wasm needs no awaiting. */

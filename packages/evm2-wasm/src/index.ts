@@ -70,6 +70,7 @@ export type {
 	MemoryProvider,
 	MemoryStoreOptions,
 	Outcome,
+	RecordedFrame,
 	RecoverSignerOptions,
 	RequestDefaults,
 	SpecInput,

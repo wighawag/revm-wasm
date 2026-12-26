@@ -13,15 +13,15 @@ This is the part that matters more than any individual field.
 3. **The version is readable at runtime**, so a decoder can refuse a format it does not understand rather than misread it:
 
 ```ts
-evm.outcomeFormatVersion; // 5
+evm.outcomeFormatVersion; // 6 for evm2.wasm, 5 for revm.wasm
 evm.abiVersion; // 1
 ```
 
 That discipline is the only reason a downstream decoder survived v1 (read-only) to v2 (logs and code bytes) to v3 (conditional bloom and trailing effective gas price) to v4 (trailing EIP-4844 blob gas fields) to v5 (the request-gated recorded-calls section). A future trace section is the same move again.
 
-**Flag-word bits 10 and above are unallocated and reserved**, so a future per-call capability needs no new argument. See ADR 0004.
+**Flag-word bits 11 and above are unallocated and reserved**, so a future per-call capability needs no new argument. See ADR 0004.
 
-## Outcome blob, version 5
+## Outcome blob, version 6
 
 ```text
 u8   status: 0 success, 1 revert, 2 halt, 3 validation error
@@ -52,11 +52,32 @@ u64  blob gas used (LE)   == revm's `Transaction::total_blob_gas`
 u32  recorded call count, then per call, in the order frames were entered:
        u32 input length, then bytes
 u32  byte length of the section above (a FOOTER: read it from the end)
+--- v6 (evm2.wasm only): ONLY when the request set flag bit 10 (RECORD_FRAMES) ---
+u32  frames dropped, because there were too many
+u32  frame count, then per frame, in the order they were entered:
+       u8   kind: 0 CALL, 1 DELEGATECALL, 2 CALLCODE, 3 CREATE, 4 CREATE2, 5 STATICCALL
+       u8   status: 0 success, 1 revert, 2 halt
+       u8   flags: bit0 the last pc is present, bit1 the jumps were dropped,
+                   bit2 the input or the output was dropped
+       u16  depth, 0 for the transaction's own frame
+       [20] from   [20] to   [20] call target   [20] code address
+       [32] value (BE)
+       u64  gas limit   u64 gas used
+       u32  last pc (0 when absent)
+       u32  length of the stop reason, then its name as UTF-8
+       u32  input length, then bytes
+       u32  output length, then bytes
+       u32  jump count, then u32 pc each
+u32  byte length of the section above (a FOOTER)
 ```
 
 ### The recorded-calls section (v5)
 
 Present when, and only when, the request set `RECORD_CALLS` (`recordCallsTo` in the API). **Everything before it is byte-for-byte the v4 blob the same request produces without the bit**, whichever path produced that: a full outcome, the light head, or a validation error. That is why it carries a footer. A decoder that set the bit reads the last 4 bytes, strips the section and the footer off the end, and decodes the rest exactly as v4, with no branch on status or path. A requested section is always present, so an empty list means nothing called the address. Each entry is the input of one call frame whose **code** address is the target (CALL, STATICCALL, DELEGATECALL and CALLCODE alike), including frames that later revert. See ADR 0007.
+
+### The recorded-frames section (v6)
+
+Present when, and only when, the request set `RECORD_FRAMES` (`recordFrames` in the API), after the recorded-calls section when both were asked. Everything before it is byte-for-byte the blob the same request produces without the bit, so a decoder strips the two sections from the end, this one first. Only a frame that failed lists its jumps. See [ADR 0009](adr/0009-frame-recorder.md).
 
 ### The four things a hand-rolled decoder gets wrong
 
@@ -119,7 +140,8 @@ Integers are little-endian; 256-bit quantities are big-endian.
 | 7 | `DISABLE_EIP3607` | skip EIP-3607, which rejects a sender with deployed code (revm `disable_eip3607`) |
 | 8 | `DISABLE_TX_GAS_LIMIT_CAP` | lift EIP-7825's per-transaction gas cap (revm `tx_gas_limit_cap = Some(u64::MAX)`); no effect before Osaka or from Amsterdam on |
 | 9 | `RECORD_CALLS` | record the input of every call frame running the target's code; appends the v5 section (ADR 0007) |
-| 10+ | reserved | unallocated; an artifact that does not know a bit ignores it |
+| 10 | `RECORD_FRAMES` | record every frame; appends the v6 section (ADR 0009). evm2.wasm only: revm.wasm ignores it, and the loader refuses to set it there |
+| 11+ | reserved | unallocated; an artifact that does not know a bit ignores it |
 
 Bits 7 and 8 are not set by `RELAX_VALIDATION`. Bit 9 is not a simulation switch at all: it observes, so it needs no cargo feature and is allowed with `COMMIT`. An artifact that predates it ignores the bit and the trailing target, and the TypeScript layer refuses `recordCallsTo` against an artifact whose `outcomeFormatVersion` is below 5. Bits 4 to 8 need the `relaxed-validation` cargo feature, which the shipped build enables. An artifact built without it ignores them, and the check the caller asked to skip then rejects the transaction with revm's own reason: loud, never a silently different number. The TypeScript layer refuses the options up front in that case, and refuses them on any committing path (see ADR 0006).
 

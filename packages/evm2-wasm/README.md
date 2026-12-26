@@ -21,6 +21,24 @@ evm.engineVersion; // '1.0.0'
 
 The API is the one [`revm-wasm`](https://github.com/wighawag/evm-wasm#readme) has, with `createEvm2` and `createEvm2Sync` in place of `createRevm` and `createRevmSync`. Its README documents every option, how to bring your own state, and how to load the wasm. The exceptions are `revmVersion` and `revmRevision`, which this package does not have: read `engineVersion` and `engineRevision`.
 
+## Finding where a call failed
+
+This is the one thing `revm-wasm` does not have. `recordFrames` returns every call and create of an execution, and for those that failed, the program counters a compiler's source map needs:
+
+```ts
+const out = evm.sibling().call({from, to, data, gasLimit, recordFrames: true});
+for (const f of out.recordedFrames) {
+	f.kind; // 'CALL', 'STATICCALL', 'CREATE'...
+	f.depth; // 0 for the first; its parent is the closest one before it with a smaller depth
+	f.status; // 'success', 'revert' or 'halt', and f.stop says how: 'OutOfGas', 'InvalidJump'...
+	f.codeAddress; // whose code ran
+	f.lastPc; // where it ended
+	f.jumps; // the jumps that led there, when it failed
+}
+```
+
+It changes nothing about the execution. It is slower, since every instruction is watched, and it takes more of the JavaScript stack per nested call. An instance that runs out of stack cannot be used again, so run a failed call a second time on `evm.sibling()`, another instance over the same state. It works on every entry point, and with `returnState: false`. What it keeps is limited, and `jumpsDropped`, `dataDropped` and `recordedFramesDropped` say when something was left out. ([ADR 0009](https://github.com/wighawag/evm-wasm/blob/main/docs/adr/0009-frame-recorder.md))
+
 ## evm2 or revm?
 
 `revm-wasm` is the default choice. It has been in use for longer, and its artifact is about 10% smaller. evm2 is the revm authors' rewrite. Measured in Chromium, it is about 1.4x faster on arithmetic-heavy execution and about the same on keccak and on small `eth_call`s.

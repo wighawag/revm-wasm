@@ -31,7 +31,7 @@ describe('the published tarball', () => {
 		expect(evm.engine).toBe('evm2');
 		expect(evm.engineVersion).toBe('1.0.0');
 		expect(evm.abiVersion).toBe(1);
-		expect(evm.outcomeFormatVersion).toBe(5);
+		expect(evm.outcomeFormatVersion).toBe(6);
 	});
 
 	it('credits evm2 and says it is unofficial', () => {

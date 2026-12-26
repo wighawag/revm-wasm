@@ -4,7 +4,7 @@ import type {BlockEnv, ExecuteOptions} from './types.js';
 /**
  * Per-call flag bits. These mirror `revm_wasm_core::flags` exactly.
  *
- * **Bits 10 and above are unallocated and reserved**, on purpose. A future
+ * **Bits 11 and above are unallocated and reserved**, on purpose. A future
  * per-call capability (a trace, a build-variant switch, a custom-precompile
  * opt-in) can be enabled by setting a new bit, with no new argument and no
  * breaking change at any entry point. An artifact that does not know a bit
@@ -33,6 +33,11 @@ export const Flags = {
 	 * a trailing `[20]` target after the extras section (ADR 0007).
 	 */
 	RECORD_CALLS: 1 << 9,
+	/**
+	 * `recordFrames`: record every call and create frame. Observation only, like
+	 * RECORD_CALLS (ADR 0009). An evm2.wasm capability; revm.wasm lacks it.
+	 */
+	RECORD_FRAMES: 1 << 10,
 } as const;
 
 /**

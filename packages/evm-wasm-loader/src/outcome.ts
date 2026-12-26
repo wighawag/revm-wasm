@@ -1,4 +1,10 @@
-import type {AccountChange, ExecutionStatus, Log, Outcome} from './types.js';
+import type {
+	AccountChange,
+	ExecutionStatus,
+	Log,
+	Outcome,
+	RecordedFrame,
+} from './types.js';
 
 const STATUS: ExecutionStatus[] = [
 	'success',
@@ -12,7 +18,7 @@ const ZERO_BLOOM = new Uint8Array(256);
 const decoder = new TextDecoder();
 
 /**
- * The outcome blob layout, version 5.
+ * The outcome blob layout, version 6.
  *
  * ```text
  * u8   status: 0 success, 1 revert, 2 halt, 3 validation error
@@ -36,6 +42,9 @@ const decoder = new TextDecoder();
  * ---- v5: ONLY when the request set RECORD_CALLS (recordCallsTo):
  * u32  recorded call count, then per call: u32 input length + bytes
  * u32  byte length of that section (a FOOTER, read from the end)
+ * ---- v6: ONLY when the request set RECORD_FRAMES (recordFrames), after v5's:
+ * u32  frames dropped, u32 frame count, then per frame: see docs/outcome-format.md
+ * u32  byte length of that section (a FOOTER)
  * ```
  *
  * The v5 section is conditional on the REQUEST, never on the data, and it is
@@ -63,9 +72,9 @@ const decoder = new TextDecoder();
  *
  * The head is at fixed offsets across versions and new sections are appended
  * after it. That discipline is the only reason a downstream decoder survived v1
- * to v2 to v3 to v4 to v5, and it is what a future trace section would follow.
+ * to v2 to v3 to v4 to v5 to v6.
  */
-export const OUTCOME_FORMAT_VERSION = 5;
+export const OUTCOME_FORMAT_VERSION = 6;
 
 /** What the caller asked for, which the blob itself does not restate. */
 export interface DecodeOptions {
@@ -74,6 +83,8 @@ export interface DecodeOptions {
 	 * with the recorded-calls section and its footer.
 	 */
 	recordedCalls?: boolean;
+	/** The same for `recordFrames` (flag RECORD_FRAMES). */
+	recordedFrames?: boolean;
 }
 
 /**
@@ -86,6 +97,14 @@ export function decodeOutcome(
 	buf: Uint8Array,
 	options: DecodeOptions = {},
 ): Outcome {
+	if (options.recordedFrames) {
+		const {rest, frames, dropped} = splitRecordedFrames(buf);
+		return {
+			...decodeOutcome(rest, {recordedCalls: options.recordedCalls}),
+			recordedFrames: frames,
+			recordedFramesDropped: dropped,
+		};
+	}
 	if (options.recordedCalls) {
 		const {rest, calls} = splitRecordedCalls(buf);
 		return {...decodeOutcome(rest), recordedCalls: calls};
@@ -258,6 +277,92 @@ function splitRecordedCalls(buf: Uint8Array): {
 	if (o !== end)
 		throw new Error('evm-wasm-loader: malformed recorded-calls section');
 	return {rest: buf.subarray(0, start), calls};
+}
+
+const FRAME_KIND: RecordedFrame['kind'][] = [
+	'CALL',
+	'DELEGATECALL',
+	'CALLCODE',
+	'CREATE',
+	'CREATE2',
+	'STATICCALL',
+];
+const FRAME_STATUS: RecordedFrame['status'][] = ['success', 'revert', 'halt'];
+/** The fixed fields, then four empty length-prefixed ones. */
+const FRAME_MIN = 5 + 20 * 4 + 32 + 8 * 2 + 4 + 4 * 4;
+
+/** Strip the v6 frames section (and its footer) off the end. */
+function splitRecordedFrames(buf: Uint8Array): {
+	rest: Uint8Array;
+	frames: RecordedFrame[];
+	dropped: number;
+} {
+	const malformed = () =>
+		new Error('evm-wasm-loader: malformed recorded-frames section');
+	const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+	if (buf.length < 8)
+		throw new Error('evm-wasm-loader: outcome has no recorded-frames section');
+	const end = buf.length - 4;
+	const start = end - dv.getUint32(end, true);
+	if (start < 0 || end - start < 8) throw malformed();
+	let o = start;
+	const take = (n: number) => {
+		if (n > end - o) throw malformed();
+		o += n;
+		return o - n;
+	};
+	const u32 = () => dv.getUint32(take(4), true);
+	const bytes = (n: number) => {
+		const at = take(n);
+		return buf.slice(at, at + n);
+	};
+	const dropped = u32();
+	const count = u32();
+	if (count > (end - o) / FRAME_MIN) throw malformed();
+	const frames: RecordedFrame[] = [];
+	for (let i = 0; i < count; i++) {
+		const kind = FRAME_KIND[buf[take(1)]];
+		const status = FRAME_STATUS[buf[take(1)]];
+		if (kind === undefined || status === undefined) throw malformed();
+		const flags = buf[take(1)];
+		const depth = dv.getUint16(take(2), true);
+		const from = bytes(20);
+		const to = bytes(20);
+		const callTarget = bytes(20);
+		const codeAddress = bytes(20);
+		const value = readBE(dv, take(32));
+		const gasLimit = dv.getBigUint64(take(8), true);
+		const gasUsed = dv.getBigUint64(take(8), true);
+		const lastPc = u32();
+		const stop = decoder.decode(bytes(u32()));
+		const input = bytes(u32());
+		const output = bytes(u32());
+		const jumpCount = u32();
+		if (jumpCount > (end - o) / 4) throw malformed();
+		const jumps = new Uint32Array(jumpCount);
+		for (let j = 0; j < jumpCount; j++) jumps[j] = u32();
+		frames.push({
+			kind,
+			depth,
+			from,
+			to,
+			callTarget,
+			codeAddress,
+			value,
+			gasLimit,
+			gasUsed,
+			input,
+			output,
+			status,
+			stop,
+			...(flags & 1 ? {lastPc} : {}),
+			jumps,
+			jumpsDropped: (flags & 2) !== 0,
+			dataDropped: (flags & 4) !== 0,
+		});
+	}
+	if (o !== end) throw malformed();
+	return {rest: buf.subarray(0, start), frames, dropped};
 }
 
 function readBE(dv: DataView, offset: number): bigint {
