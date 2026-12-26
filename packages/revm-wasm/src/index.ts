@@ -43,4 +43,5 @@ export type {
 	ExecutionStatus,
 	Log,
 	Outcome,
+	RecordedFrame,
 } from 'evm-wasm-loader';

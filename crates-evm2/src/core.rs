@@ -11,6 +11,8 @@
 //!   consumers match on.
 //! * **`RECORD_CALLS`** is an evm2 `Inspector` (`CallRecorder`), installed only
 //!   for a request that asks.
+//! * **`RECORD_FRAMES`** (ADR 0009) is an inspector too (`FrameRecorder`). revm.wasm
+//!   does not have it.
 //! * **Deleted accounts** keep no last state in evm2, so the one the outcome
 //!   reports is reconstructed (`outcome_info`). It carries no meaning.
 
@@ -46,6 +48,7 @@ pub mod flags {
     pub const DISABLE_EIP3607: u32 = 1 << 7;
     pub const DISABLE_TX_GAS_LIMIT_CAP: u32 = 1 << 8;
     pub const RECORD_CALLS: u32 = 1 << 9;
+    pub const RECORD_FRAMES: u32 = 1 << 10;
 }
 
 /// Same contract as `revm_wasm_core::HostDb`.
@@ -271,6 +274,9 @@ impl CallRequest {
     pub fn record_target(&self) -> Option<[u8; 20]> {
         self.record_calls_to.filter(|_| self.flags & flags::RECORD_CALLS != 0)
     }
+    pub fn records_frames(&self) -> bool {
+        self.flags & flags::RECORD_FRAMES != 0
+    }
     pub fn is_create(&self) -> bool {
         self.flags & flags::CREATE != 0
     }
@@ -494,12 +500,23 @@ impl<H: HostDb + Clone + 'static> CallExecutor<H> {
         };
         let tx = Recovered::new_unchecked(tx, Address::from(req.caller));
         let commit = !light && req.wants_commit();
-        let mut recorder = req.record_target().map(|t| CallRecorder { target: Address::from(t), calls: Vec::new(), open: Vec::new() });
-        let executed = match recorder.as_mut() {
-            Some(r) => self.evm.transact_with_inspector(&tx, r),
-            None => self.evm.transact(&tx),
+        let mut calls = req.record_target().map(|t| CallRecorder { target: Address::from(t), calls: Vec::new(), open: Vec::new() });
+        let mut frames = req.records_frames().then(FrameRecorder::default);
+        let executed = match (calls.as_mut(), frames.as_mut()) {
+            (None, None) => self.evm.transact(&tx),
+            (Some(c), None) => self.evm.transact_with_inspector(&tx, c),
+            (None, Some(f)) => self.evm.transact_with_inspector(&tx, f),
+            (Some(c), Some(f)) => self.evm.transact_with_inspector(&tx, &mut (c, f)),
         };
-        let blob = match executed {
+        // Before anything is committed: they are what can be large.
+        let mut recorded = Vec::new();
+        if let Some(r) = calls {
+            encode_recorded_calls(&mut recorded, &r.calls);
+        }
+        if let Some(r) = frames {
+            encode_recorded_frames(&mut recorded, &r);
+        }
+        let mut blob = match executed {
             Err(e) => encode_validation_error(&revm_error_text(&e)),
             Ok(executed) => {
                 if light {
@@ -526,10 +543,7 @@ impl<H: HostDb + Clone + 'static> CallExecutor<H> {
                 }
             }
         };
-        let mut blob = blob;
-        if let Some(r) = recorder {
-            encode_recorded_calls(&mut blob, &r.calls);
-        }
+        blob.extend_from_slice(&recorded);
         blob
     }
 }
@@ -537,6 +551,9 @@ impl<H: HostDb + Clone + 'static> CallExecutor<H> {
 fn finish(req: &CallRequest, mut blob: Vec<u8>) -> Vec<u8> {
     if req.record_target().is_some() {
         encode_recorded_calls(&mut blob, &[]);
+    }
+    if req.records_frames() {
+        encode_recorded_frames(&mut blob, &FrameRecorder::default());
     }
     blob
 }
@@ -590,6 +607,202 @@ impl evm2::Inspector<BaseEvmTypes> for CallRecorder {
                 self.calls.truncate(index);
             }
         }
+    }
+}
+
+/// One call or create frame, as [`FrameRecorder`] saw it.
+pub struct Frame {
+    kind: evm2::interpreter::MessageKind,
+    depth: u16,
+    from: Address,
+    to: Address,
+    call_target: Address,
+    code_address: Address,
+    value: U256,
+    gas_limit: u64,
+    gas_used: u64,
+    stop: evm2::interpreter::InstrStop,
+    input: Bytes,
+    output: Bytes,
+    /// Program counters of the frame's `JUMP`s and `JUMPI`s, in order. Kept only
+    /// for a frame that failed.
+    jumps: Vec<u32>,
+    jumps_dropped: bool,
+    /// Its input or its output was over what is left of [`MAX_BYTES`].
+    data_dropped: bool,
+    /// Of the last instruction the frame started. `None` when it ran none.
+    last_pc: Option<u32>,
+}
+
+impl Frame {
+    /// 0 success, 1 revert, 2 anything else: the outcome's own numbers.
+    fn status(&self) -> u8 {
+        use evm2::interpreter::InstrStop;
+        match self.stop {
+            s if s.is_success() => 0,
+            InstrStop::Revert => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// Every frame, in the order they were entered, with the jumps of those that
+/// failed (ADR 0009). Installed only for a request that asks.
+///
+/// EVERYTHING IT HOLDS IS BOUNDED, because gas does not bound it: a call costs 100
+/// gas however large its input is, and running out of memory would take the whole
+/// instance down.
+#[derive(Default)]
+pub struct FrameRecorder {
+    frames: Vec<Frame>,
+    /// Indices in `frames` of the frames still running, innermost last.
+    open: Vec<usize>,
+    /// Jumps held by all frames together, against [`MAX_JUMPS`].
+    jumps: usize,
+    /// Bytes of input and output held, against [`MAX_BYTES`].
+    bytes: usize,
+    /// Frames given up, see [`MAX_FRAMES`].
+    dropped: u32,
+}
+
+/// Inputs and outputs. One that does not fit is left out, and its frame says so.
+const MAX_BYTES: usize = 4 << 20;
+
+/// Past it, the frames that have ended are given up, and only the path to the
+/// running one is kept: what fails next is what the caller wants to hear about.
+const MAX_FRAMES: usize = 1 << 15;
+
+/// 4 MiB of program counters. A loop that runs out of the most gas a transaction
+/// may have jumps more often than that, and its path tells nobody anything: the
+/// frame then keeps its last program counter and says its jumps were dropped.
+const MAX_JUMPS: usize = 1 << 20;
+
+impl FrameRecorder {
+    fn enter(
+        &mut self,
+        message: &evm2::interpreter::Message<BaseEvmTypes>,
+        memory: &evm2::interpreter::Memory,
+    ) {
+        if self.frames.len() == MAX_FRAMES {
+            self.drop_ended();
+        }
+        let fits = message.input.len() <= MAX_BYTES - self.bytes;
+        let input = if fits { message.input.to_bytes(memory) } else { Bytes::new() };
+        self.bytes += input.len();
+        self.open.push(self.frames.len());
+        self.frames.push(Frame {
+            kind: message.kind,
+            depth: message.depth,
+            from: message.caller,
+            to: message.destination,
+            call_target: message.call_target,
+            code_address: message.code_address,
+            value: message.value,
+            gas_limit: message.gas_limit,
+            gas_used: 0,
+            stop: Default::default(),
+            input,
+            output: Bytes::new(),
+            jumps: Vec::new(),
+            jumps_dropped: false,
+            data_dropped: !fits,
+            last_pc: None,
+        });
+    }
+
+    /// Keeps the frames still running, of which there are at most 1,025.
+    fn drop_ended(&mut self) {
+        let all = core::mem::take(&mut self.frames);
+        let before = all.len();
+        let mut open = self.open.iter().peekable();
+        for (i, frame) in all.into_iter().enumerate() {
+            if open.next_if(|&&o| o == i).is_some() {
+                self.frames.push(frame);
+            } else {
+                self.jumps -= frame.jumps.len();
+                self.bytes -= frame.input.len() + frame.output.len();
+            }
+        }
+        self.dropped += (before - self.frames.len()) as u32;
+        self.open = (0..self.frames.len()).collect();
+    }
+
+    fn exit(&mut self, result: &evm2::interpreter::MessageResult<BaseEvmTypes>) {
+        let Some(frame) = self.open.pop().and_then(|i| self.frames.get_mut(i)) else {
+            return;
+        };
+        frame.stop = result.stop;
+        frame.gas_used = frame.gas_limit.saturating_sub(result.gas.remaining());
+        if result.output.len() <= MAX_BYTES - self.bytes {
+            self.bytes += result.output.len();
+            frame.output = result.output.clone();
+        } else {
+            frame.data_dropped = true;
+        }
+        if result.stop.is_success() {
+            self.jumps -= frame.jumps.len();
+            frame.jumps = Vec::new();
+            frame.jumps_dropped = false;
+        }
+    }
+}
+
+impl evm2::Inspector<BaseEvmTypes> for FrameRecorder {
+    fn step(&mut self, interp: &mut evm2::interpreter::Interpreter<'_, '_, BaseEvmTypes>) {
+        const JUMP: u8 = 0x56;
+        const JUMPI: u8 = 0x57;
+        let Some(frame) = self.open.last().and_then(|&i| self.frames.get_mut(i)) else {
+            return;
+        };
+        let pc = interp.pc() as u32;
+        frame.last_pc = Some(pc);
+        if frame.jumps_dropped || !matches!(interp.opcode(), JUMP | JUMPI) {
+            return;
+        }
+        if self.jumps == MAX_JUMPS {
+            self.jumps -= frame.jumps.len();
+            frame.jumps = Vec::new();
+            frame.jumps_dropped = true;
+        } else {
+            self.jumps += 1;
+            frame.jumps.push(pc);
+        }
+    }
+
+    fn call(
+        &mut self,
+        interp: &mut evm2::interpreter::Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut evm2::interpreter::Message<BaseEvmTypes>,
+    ) -> Option<evm2::interpreter::MessageResult<BaseEvmTypes>> {
+        self.enter(message, interp.memory());
+        None
+    }
+
+    fn call_end(
+        &mut self,
+        _interp: &mut evm2::interpreter::Interpreter<'_, '_, BaseEvmTypes>,
+        _message: &evm2::interpreter::Message<BaseEvmTypes>,
+        result: &mut evm2::interpreter::MessageResult<BaseEvmTypes>,
+    ) {
+        self.exit(result);
+    }
+
+    fn create(
+        &mut self,
+        interp: &mut evm2::interpreter::Interpreter<'_, '_, BaseEvmTypes>,
+        message: &mut evm2::interpreter::Message<BaseEvmTypes>,
+    ) -> Option<evm2::interpreter::MessageResult<BaseEvmTypes>> {
+        self.enter(message, interp.memory());
+        None
+    }
+
+    fn create_end(
+        &mut self,
+        _interp: &mut evm2::interpreter::Interpreter<'_, '_, BaseEvmTypes>,
+        _message: &evm2::interpreter::Message<BaseEvmTypes>,
+        result: &mut evm2::interpreter::MessageResult<BaseEvmTypes>,
+    ) {
+        self.exit(result);
     }
 }
 
@@ -684,6 +897,47 @@ pub fn encode_recorded_calls(out: &mut Vec<u8>, calls: &[Bytes]) {
     for c in calls {
         out.extend_from_slice(&(c.len() as u32).to_le_bytes());
         out.extend_from_slice(c.as_ref());
+    }
+    let section_len = (out.len() - start) as u32;
+    out.extend_from_slice(&section_len.to_le_bytes());
+}
+
+/// The frames section (outcome format v6, ADR 0009), framed by a footer as the
+/// recorded calls are, and always AFTER them. The layout is in
+/// `docs/outcome-format.md`.
+pub fn encode_recorded_frames(out: &mut Vec<u8>, recorder: &FrameRecorder) {
+    let start = out.len();
+    let bytes = |out: &mut Vec<u8>, b: &[u8]| {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    out.extend_from_slice(&recorder.dropped.to_le_bytes());
+    out.extend_from_slice(&(recorder.frames.len() as u32).to_le_bytes());
+    for f in &recorder.frames {
+        out.push(f.kind as u8);
+        out.push(f.status());
+        out.push(
+            u8::from(f.last_pc.is_some())
+                | (u8::from(f.jumps_dropped) << 1)
+                | (u8::from(f.data_dropped) << 2),
+        );
+        out.extend_from_slice(&f.depth.to_le_bytes());
+        out.extend_from_slice(f.from.as_slice());
+        out.extend_from_slice(f.to.as_slice());
+        out.extend_from_slice(f.call_target.as_slice());
+        out.extend_from_slice(f.code_address.as_slice());
+        out.extend_from_slice(&f.value.to_be_bytes::<32>());
+        out.extend_from_slice(&f.gas_limit.to_le_bytes());
+        out.extend_from_slice(&f.gas_used.to_le_bytes());
+        out.extend_from_slice(&f.last_pc.unwrap_or(0).to_le_bytes());
+        // The variant's name is the vocabulary: no number of evm2's leaks out.
+        bytes(out, format!("{:?}", f.stop).as_bytes());
+        bytes(out, &f.input);
+        bytes(out, &f.output);
+        out.extend_from_slice(&(f.jumps.len() as u32).to_le_bytes());
+        for pc in &f.jumps {
+            out.extend_from_slice(&pc.to_le_bytes());
+        }
     }
     let section_len = (out.len() - start) as u32;
     out.extend_from_slice(&section_len.to_le_bytes());

@@ -4,7 +4,7 @@
 
 use core::cell::RefCell;
 use crate::core::{
-    self as revm_wasm_core, ecrecover_address, encode_recorded_calls, encode_validation_error,
+    self as revm_wasm_core, ecrecover_address, encode_recorded_calls, encode_recorded_frames, encode_validation_error,
     spec_from_u8, CallExecutor, CallRequest, HostDb, TxExtras,
 };
 
@@ -152,12 +152,13 @@ pub const ABI_VERSION: u32 = 1;
 /// fields (`blobGasUsed`, `blobGasPrice`) after the effective gas price, v5
 /// appends the recorded-calls section (with a length footer) ONLY when the
 /// request sets `flags::RECORD_CALLS`, so a v5 blob without it is byte-for-byte
-/// a v4 blob (ADR 0007). The head has been at identical byte offsets across all
-/// five versions, and that
+/// a v4 blob (ADR 0007). v6 appends the frames section after it, ONLY when the
+/// request sets `flags::RECORD_FRAMES` (ADR 0009). revm.wasm is still at v5. The
+/// head has been at identical byte offsets across all six versions, and that
 /// is the discipline: the head is fixed, new sections are appended, and this
 /// number is readable at runtime so a decoder can refuse what it does not
 /// understand instead of misreading it.
-pub const OUTCOME_FORMAT_VERSION: u32 = 5;
+pub const OUTCOME_FORMAT_VERSION: u32 = 6;
 
 /// Version of the request blob layout. Its head is fixed at offsets 0..140.
 pub const REQUEST_FORMAT_VERSION: u8 = 1;
@@ -174,7 +175,7 @@ pub const REQUEST_FORMAT_VERSION: u8 = 1;
 /// 0    u8   version (REQUEST_FORMAT_VERSION)
 /// 1    u8   spec id (revm SpecId discriminant)
 /// 2    u16  reserved, must be 0
-/// 4    u32  flags (see revm_wasm_core::flags; bits 10+ unallocated)
+/// 4    u32  flags (see revm_wasm_core::flags; bits 11+ unallocated)
 /// 8    u64  gas limit
 /// 16   u64  chain id
 /// 24   u64  block number
@@ -395,6 +396,9 @@ fn run(len: u32, light: bool) -> u32 {
                 // (empty) on a malformed request, so the decoder never guesses.
                 if len >= 8 && u32_le(&s.request[4..8]) & revm_wasm_core::flags::RECORD_CALLS != 0 {
                     encode_recorded_calls(&mut out, &[]);
+                }
+                if len >= 8 && u32_le(&s.request[4..8]) & revm_wasm_core::flags::RECORD_FRAMES != 0 {
+                    encode_recorded_frames(&mut out, &Default::default());
                 }
                 s.outcome = out;
                 return s.outcome.len() as u32;

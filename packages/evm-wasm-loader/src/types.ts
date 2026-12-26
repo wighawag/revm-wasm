@@ -259,6 +259,25 @@ export interface ExecuteOptions {
 	 * older one is refused rather than returning a silently empty list.
 	 */
 	recordCallsTo?: Address;
+
+	/**
+	 * Record every call and create frame, and return them as
+	 * {@link Outcome.recordedFrames}. Off unless set.
+	 *
+	 * For explaining a failure: which calls led there, how each one ended, and
+	 * the program counters a source map needs to turn it into a line. It
+	 * OBSERVES: gas, return data, logs and state changes are what they are
+	 * without it, as long as the JavaScript stack holds: it takes about a fifth
+	 * more of it per nested call, so very deep recursion throws a `RangeError` a
+	 * little sooner, and THAT LEAVES ANY INSTANCE UNUSABLE. It is also slower,
+	 * since every instruction is watched. So the intended use is to run a failed
+	 * call a second time, on {@link Evm.sibling}.
+	 *
+	 * Allowed on every entry point, committing or not, and with
+	 * `returnState: false`. Only `evm2.wasm` has it (outcome format 6); any other
+	 * artifact is refused rather than returning a silently empty list.
+	 */
+	recordFrames?: boolean;
 }
 
 /** One emitted log, in emission order. */
@@ -364,4 +383,58 @@ export interface Outcome {
 	 * exactly when `recordCallsTo` was set, undefined otherwise.
 	 */
 	recordedCalls?: Uint8Array[];
+	/**
+	 * Every frame, in the order they were entered, the top-level one first.
+	 * Present exactly when `recordFrames` was set, and empty when the transaction
+	 * was refused before it ran.
+	 */
+	recordedFrames?: RecordedFrame[];
+	/**
+	 * How many frames were given up because there were more than 32,768. Those
+	 * that remain always hold the path to the last one entered.
+	 */
+	recordedFramesDropped?: number;
+}
+
+/** One call or create, as recorded by `recordFrames`. */
+export interface RecordedFrame {
+	kind:
+		'CALL' | 'DELEGATECALL' | 'CALLCODE' | 'CREATE' | 'CREATE2' | 'STATICCALL';
+	/** 0 for the transaction's own frame. A frame's parent is the closest one before it with a smaller depth. */
+	depth: number;
+	from: Uint8Array;
+	/** The account the frame runs as. For a create, the new contract's address. */
+	to: Uint8Array;
+	/** The address that was called: not `to` for DELEGATECALL and CALLCODE. */
+	callTarget: Uint8Array;
+	/**
+	 * Where its code came from: the called address, or what an EIP-7702 account
+	 * delegates to. For a create the code is `input`.
+	 */
+	codeAddress: Uint8Array;
+	value: bigint;
+	/** Gas the frame was given, and what it used, before any refund. */
+	gasLimit: bigint;
+	gasUsed: bigint;
+	input: Uint8Array;
+	/** Return data, revert data, or a create's deployed code. */
+	output: Uint8Array;
+	/** `halt` covers a frame refused before it ran, whose `lastPc` is undefined. */
+	status: 'success' | 'revert' | 'halt';
+	/**
+	 * The engine's name for how it ended: `Stop`, `Return`, `Revert`, `OutOfGas`,
+	 * `InvalidJump`, `OutOfFunds`... Meant to be read, and not a closed list.
+	 */
+	stop: string;
+	/** The last instruction the frame started. Undefined when it ran none. */
+	lastPc?: number;
+	/**
+	 * Program counters of its JUMP and JUMPI instructions, in order. Kept only for
+	 * a frame that FAILED, so that a long transaction costs little.
+	 */
+	jumps: Uint32Array;
+	/** The jumps passed the limit (about a million) and were dropped: `jumps` is empty. */
+	jumpsDropped: boolean;
+	/** Its input or output was left out, and is empty: all of them pass 4 MiB together. */
+	dataDropped: boolean;
 }

@@ -50,4 +50,5 @@ export type {
 	ExecutionStatus,
 	Log,
 	Outcome,
+	RecordedFrame,
 } from './types.js';
